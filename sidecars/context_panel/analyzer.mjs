@@ -17,6 +17,11 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 export const ID_RE = /^[0-9a-f-]{8,}$/i;
 const UUID_FIND_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi;
 export const DEFAULT_CONTEXT_LIMIT = 1048576; // 1M tokens
+const IS_WIN = process.platform === 'win32';
+
+function pathKey(p) {
+  return IS_WIN ? p.toLowerCase() : p;
+}
 
 const MODEL_IDS = {
   246: 'gemini-2.5-pro',
@@ -568,7 +573,7 @@ function parseYamlFrontmatter(text) {
   const rawMeta = text.slice(3, endIdx).trim();
   const body = text.slice(endIdx + 4).trimStart();
   const meta = {};
-  const lines = rawMeta.split('\n');
+  const lines = rawMeta.split(/\r?\n/);
   for (let i = 0; i < lines.length; i++) {
     const m = /^([a-zA-Z0-9_-]+)\s*:\s*(.*)$/.exec(lines[i]);
     if (!m) continue;
@@ -640,7 +645,16 @@ function uriToPath(uri) {
     try {
       return fileURLToPath(uri);
     } catch {
-      return decodeURIComponent(uri.slice(7));
+      try {
+        const decoded = decodeURIComponent(uri.slice(7));
+        if (IS_WIN) {
+          const winPath = decoded.replace(/^\/([a-zA-Z]:[\\/])/, '$1').replaceAll('/', '\\');
+          return isAbsolute(winPath) ? winPath : null;
+        }
+        return isAbsolute(decoded) ? decoded : null;
+      } catch {
+        return null;
+      }
     }
   }
   if (isAbsolute(uri)) return uri;
@@ -733,7 +747,10 @@ export async function scanCustomizations(appData, workspaceUris = [], readFileRe
 
   const plugins = collectEnabledPlugins(appData, configDir, workspaceDirs, lsPlugins);
   const pluginKey = plugins.map((p) => `${p.name}:${p.path}`).join(',');
-  const readKey = [...readFileRealPaths].sort().join(',');
+  const readPathKeys = IS_WIN
+    ? new Set([...readFileRealPaths].map((p) => (typeof p === 'string' ? pathKey(p) : p)))
+    : readFileRealPaths;
+  const readKey = [...readPathKeys].sort().join(',');
   const cacheKey = `${appData}|${workspaceDirs.join(',')}|${pluginKey}|${readKey}`;
 
   const now = Date.now();
@@ -771,13 +788,15 @@ export async function scanCustomizations(appData, workspaceUris = [], readFileRe
 
   for (const rc of ruleCandidates) {
     const real = safeRealpath(rc.path);
-    if (!real || seenRuleReal.has(real)) continue;
-    seenRuleReal.add(real);
+    if (!real) continue;
+    const realKey = pathKey(real);
+    if (seenRuleReal.has(realKey)) continue;
+    seenRuleReal.add(realKey);
     const { text, size } = readCached(real, 512 * 1024);
     if (text == null) continue;
     const { meta } = parseYamlFrontmatter(text);
     const trigger = meta.trigger || 'always_on';
-    const isLoaded = trigger === 'always_on' || readFileRealPaths.has(real);
+    const isLoaded = trigger === 'always_on' || readPathKeys.has(realKey);
     const tokens = estTextTokens(text);
     if (isLoaded) activeRulesTokens += tokens;
     else deferredRulesTokens += tokens;
@@ -817,20 +836,22 @@ export async function scanCustomizations(appData, workspaceUris = [], readFileRe
     const skillFile = join(skillDir, 'SKILL.md');
     if (!existsSync(skillFile)) return;
     const real = safeRealpath(skillFile);
-    if (!real || seenSkillPaths.has(real)) return;
+    if (!real) return;
+    const realKey = pathKey(real);
+    if (seenSkillPaths.has(realKey)) return;
     const { text, size } = readCached(real, 512 * 1024);
     if (text == null) return;
     const { meta, body } = parseYamlFrontmatter(text);
     const name = meta.name || basename(skillDir);
     if (seenSkillNames.has(name)) return;
     seenSkillNames.add(name);
-    seenSkillPaths.add(real);
+    seenSkillPaths.add(realKey);
 
     const desc = meta.description || '';
     // System prompt lists `- <name> (<path>): <description>`
     const indexTokens = estTextTokens(`- ${name} (${skillFile}): ${desc}`);
     const bodyTokens = estTextTokens(body);
-    const loaded = readFileRealPaths.has(real);
+    const loaded = readPathKeys.has(realKey);
 
     activeSkillsIndexTokens += indexTokens;
     if (loaded) loadedSkillsBodyTokens += bodyTokens;
@@ -958,7 +979,7 @@ export async function scanCustomizations(appData, workspaceUris = [], readFileRe
       if (text == null) continue;
       const tTok = estTextTokens(text);
       const tName = f.name.replace(/\.json$/, '');
-      const isRead = readFileRealPaths.has(tPath);
+      const isRead = readPathKeys.has(pathKey(tPath));
       if (isRead) loadedTok += tTok;
       else deferredTok += tTok;
 
@@ -1045,8 +1066,6 @@ export async function scanCustomizations(appData, workspaceUris = [], readFileRe
 // Safe File URI Allowlist
 // ---------------------------------------------------------------------------
 
-const IS_WIN = process.platform === 'win32';
-
 function buildAllowedRoots(appData, workspaceUris, extraPaths = []) {
   const home = homedir();
   const candidates = [
@@ -1074,9 +1093,9 @@ function canonicalAllowedFile(target, roots) {
   if (!real) return null;
   const st = statOf(real);
   if (!st.isFile) return null;
-  const realCmp = IS_WIN ? real.toLowerCase() : real;
+  const realCmp = pathKey(real);
   const ok = roots.some((r) => {
-    const rootCmp = IS_WIN ? r.toLowerCase() : r;
+    const rootCmp = pathKey(r);
     return realCmp.startsWith(rootCmp) || realCmp === rootCmp.slice(0, -1);
   });
   return ok ? pathToFileURL(real).href : null;
